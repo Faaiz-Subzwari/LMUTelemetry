@@ -1,4 +1,4 @@
-{"speed":0,"throttle":0,"brake":0,"elapsedTime":18.622500000000002,"lap":1}
+{"speed":0,"throttle":0,"brake":0,"elapsedTime":18.622500000000002,"lap":1, }
 {"speed":0,"throttle":0,"brake":0,"elapsedTime":18.6825,"lap":1}
 {"speed":0,"throttle":0,"brake":0,"elapsedTime":18.7225,"lap":1}
 {"speed":0,"throttle":0,"brake":0,"elapsedTime":18.742500000000003,"lap":1}

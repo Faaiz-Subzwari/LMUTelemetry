@@ -1,120 +1,94 @@
-﻿using Fleck;
+﻿
+using Fleck;
+using System.Text;
 using System.Text.Json;
 using System.Runtime.Versioning;
-using System.Text;
 using rF2SharedMemoryNet.RF2Data.Structs;
-using Microsoft.Extensions.FileProviders;
 
 namespace LMUTelemetryTest
 {
     [SupportedOSPlatform("windows")]
     class Program
     {
-        static void Main(string[] args)
+        static async Task Main(string[] args)
         {
-            object stateLock = new();
+            // Shared memory reader
             MyMemoryReader? reader = null;
+            object stateLock = new();
+
+            // WebSocket server
             var server = new WebSocketServer("ws://0.0.0.0:8181");
-            bool gameConnected = false;
-            int prevLap = -1;
-            List<string> lapData = new();
-            bool sessionCreated = false;
-            string FilePath = null;
-            string sessionaDirectory = "sessions";
-            Directory.CreateDirectory(sessionaDirectory);
+            var clients = new List<IWebSocketConnection>();
+            object clientLock = new();
 
-            var builder = WebApplication.CreateBuilder(args);
-            builder.Services.AddCors(options =>
-            {
-                options.AddDefaultPolicy(policy =>
-                {
-                    policy.AllowAnyOrigin()
-                           .AllowAnyMethod()
-                           .AllowAnyHeader();
-                });
-            });
-            var app = builder.Build();
-            app.UseCors();
+            // Session recording
+            string sessionDirectory = "sessions";
+            Directory.CreateDirectory(sessionDirectory);
 
-            app.MapGet("/api/sessions", () =>
-            {
-               string sessionDirectory = "sessions";
-               if (!Directory.Exists(sessionDirectory))
-               {
-                   return Results.Ok("Array.Empty<object>()");
-               } 
+            StreamWriter? writer = null;
+            int previousLap = -1;
 
-               var files = Directory.GetFiles(sessionaDirectory, "*.txt").Select(file => new
-               {
-                   Name = Path.GetFileName(file),
-                   path = file
-               }).ToList();
+            using var cts = new CancellationTokenSource();
 
-               return Results.Ok(files);
-            });
-
-            app.RunAsync("http://localhost:5000");
-
-
-            Task.Run(async () =>
-            {
-                while (true)
-                {
-                    try
-                    {
-                        lock (stateLock)
-                        {
-                            if (!gameConnected)
-                            {
-                                reader = new MyMemoryReader();
-                                gameConnected = true;
-                                Console.WriteLine("[✓] Game detected - LMU plugin connected!");
-                            }
-                        }
-                    }
-                    catch
-                    {
-                        lock (stateLock)
-                        {
-                            if (gameConnected)
-                            {
-                                Console.WriteLine("[✗] Game disconnected or plugin lost.");
-                                gameConnected = false;
-                                reader?.Close();
-                                reader = null;
-                            }
-                            else
-                            { 
-                                Console.WriteLine("[⟳] Waiting for game to start and LMU plugin to be installed...");
-                            }
-                        }
-                    }
-
-                    await Task.Delay(2000); // Check every 2 seconds
-                }
-            });
-
+            // Handle browser connections
             server.Start(connection =>
             {
-                bool connectionActive = true;
-
                 connection.OnOpen = () =>
-                    // Console.WriteLine($"OnOpen {connection.ConnectionInfo.Id}");
+                {
+                    lock (clientLock)
+                        clients.Add(connection);
+
+                    Console.WriteLine("Client connected.");
+                };
 
                 connection.OnClose = () =>
                 {
-                    connectionActive = false;  // Signal loop to stop
-                    
-                    // Console.WriteLine($"OnClose {connection.ConnectionInfo.Id}");
+                    lock (clientLock)
+                        clients.Remove(connection);
+
+                    Console.WriteLine("Client disconnected.");
                 };
+            });
 
-                connection.OnMessage = message =>
-                    Console.WriteLine($"OnMessage:{message}");
-
-                Task.Run(async () =>
+            // Check for LMU connection
+            var connectionTask = Task.Run(async () =>
+            {
+                while (!cts.Token.IsCancellationRequested)
                 {
-                    // Console.WriteLine($"Client connected: {connection.ConnectionInfo.Id}");
-                    while (connectionActive)  // Stop when connection closes
+                    lock (stateLock)
+                    {
+                        if (reader == null)
+                        {
+                            try
+                            {
+                                Console.WriteLine("Attempting to connect to LMU...");
+
+                                reader = new MyMemoryReader();
+
+                                Console.WriteLine("LMU connected!");
+                            }
+                            catch (Exception e)
+                            {
+                                Console.WriteLine($"Connection failed:\n{e}");
+
+                                if (e.InnerException != null)
+                                {
+                                    Console.WriteLine($"Inner exception:\n{e.InnerException}");
+                                }
+                            }
+                        }
+                    }
+
+                    await Task.Delay(2000, cts.Token);
+                }
+            }, cts.Token);
+
+            // Main telemetry loop
+            var telemetryTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!cts.Token.IsCancellationRequested)
                     {
                         try
                         {
@@ -122,87 +96,162 @@ namespace LMUTelemetryTest
 
                             lock (stateLock)
                             {
-                                if (!gameConnected || reader == null)
-                                {
-                                    data = null;
-                                }
-                                else
-                                {
-                                    data = reader.GetPlayerTelemetry();
-                                }
+                                data = reader?.GetPlayerTelemetry();
                             }
 
                             if (!data.HasValue)
                             {
-                                Console.WriteLine("No telemetry yet...");
-                                await Task.Delay(16);
+                                await Task.Delay(16, cts.Token);
                                 continue;
                             }
 
                             var telemetry = data.Value;
-                            var v = telemetry.LocalVelocity;
+                            var velocity = telemetry.LocalVelocity;
 
+                            // Calculate speed in km/h
                             double speed = Math.Sqrt(
-                                v.X * v.X +
-                                v.Y * v.Y +
-                                v.Z * v.Z
-                            );
+                                velocity.X * velocity.X +
+                                velocity.Y * velocity.Y +
+                                velocity.Z * velocity.Z
+                            ) * 3.6;
 
-                            double speedKmh = Math.Round(speed * 3.6, 2);
-                            double throttle = Math.Round(telemetry.UnfilteredThrottle, 2) * 100;
-                            double brake = Math.Round(telemetry.UnfilteredBrake, 2) * 100;
-                            string trackName = Encoding.UTF8.GetString(telemetry.TrackName).TrimEnd('\0');
+                            speed = Math.Round(speed, 2);
+
+                            // Driver inputs (0-100%)
+                            double throttle = Math.Round(
+                                telemetry.UnfilteredThrottle * 100, 2);
+
+                            double brake = Math.Round(
+                                telemetry.UnfilteredBrake * 100, 2);
+
+                            // Lap information
+                            int lap = telemetry.LapNumber + 1;
                             double elapsedTime = telemetry.ElapsedTime;
-                            int lapNumber = telemetry.LapNumber;
 
-                            if (!sessionCreated)
-                                {
-                                    Directory.CreateDirectory(sessionaDirectory);
-                                    FilePath = trackName + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".txt";
-                                    FilePath = Path.Combine(sessionaDirectory, FilePath);
-                                    File.Create(FilePath).Close();
-                                    Console.WriteLine($"Session file created: {FilePath}");
-                                    sessionCreated = true;
-                                }
+                            // Calculate time since the current lap started
+                            double lapTime = elapsedTime - telemetry.LapStartTime;
 
+                            // Track name
+                            string trackName = Encoding.UTF8
+                                .GetString(telemetry.TrackName)
+                                .TrimEnd('\0');
+
+                            // Create session file on first telemetry sample
+                            if (writer == null)
+                            {
+                                string safeTrackName = string.Join(
+                                    "_",
+                                    trackName.Split(Path.GetInvalidFileNameChars())
+                                );
+
+                                string fileName = $"{safeTrackName}_{DateTime.Now:yyyyMMdd_HHmmss}.txt";
+
+                                string filePath = Path.Combine(
+                                    sessionDirectory, fileName);
+
+                                writer = new StreamWriter(filePath, false);
+
+                                Console.WriteLine($"Recording: {filePath}");
+                            }
+
+                            // Create telemetry JSON
                             string json = JsonSerializer.Serialize(new
                             {
-                                speed = speedKmh,
-                                throttle = throttle,
-                                brake = brake,
-                                elapsedTime = elapsedTime,
-                                lap = lapNumber + 1
+                                speed,
+                                throttle,
+                                brake,
+                                lap,
+                                elapsedTime,
+                                lapTime
                             });
 
-                            lapData.Add(json);
+                            // Write telemetry to file
+                            await writer.WriteLineAsync(json);
+                            await writer.FlushAsync();
 
-                            if (prevLap != -1 && lapNumber != prevLap)
+                            // Detect lap changes
+                            if (previousLap != -1 && lap != previousLap)
                             {
-                                Console.WriteLine("new lap started");
-                                await File.AppendAllLinesAsync(FilePath, lapData);
-                                lapData.Clear();
+                                Console.WriteLine($"Started lap {lap}");
                             }
-                            prevLap = lapNumber;
 
-                            Console.Clear();
-                            Console.WriteLine($"Speed: {speedKmh}");
-                            Console.WriteLine($"Throttle Input: {throttle}");
-                            Console.WriteLine($"Brake Input: {brake}");
+                            previousLap = lap;
+
+                            // Display telemetry in console
+                            Console.WriteLine(
+                                $"Lap: {lap} | " +
+                                $"Speed: {speed} km/h | " +
+                                $"Throttle: {throttle}% | " +
+                                $"Brake: {brake}%"
+                            );
+
+                            // Broadcast telemetry to connected clients
+                            List<IWebSocketConnection> connectedClients;
+
+                            lock (clientLock)
+                                connectedClients = clients.ToList();
+
+                            foreach (var client in connectedClients)
+                            {
+                                try
+                                {
+                                    client.Send(json);
+                                }
+                                catch
+                                {
+                                    // Client may have disconnected.
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
                         }
                         catch (Exception e)
                         {
-                            if (gameConnected)
+                            Console.WriteLine($"Telemetry error: {e.Message}");
+
+                            // Reset reader so the connection task can retry
+                            lock (stateLock)
                             {
-                                Console.WriteLine($"Telemetry error: {e.Message}");
+                                reader?.Close();
+                                reader = null;
                             }
-                            await Task.Delay(100); // Brief delay before retry
+
+                            await Task.Delay(1000, cts.Token);
                         }
 
-                        await Task.Delay(16);
+                        await Task.Delay(16, cts.Token);
                     }
-                });
-            });
+                }
+                finally
+                {
+                    if (writer != null)
+                    {
+                        await writer.DisposeAsync();
+                    }
+
+                    lock (stateLock)
+                    {
+                        reader?.Close();
+                        reader = null;
+                    }
+                }
+            }, cts.Token);
+
+            Console.WriteLine("Telemetry recorder running. Press Enter to exit.");
             Console.ReadLine();
+
+            cts.Cancel();
+
+            try
+            {
+                await Task.WhenAll(connectionTask, telemetryTask);
+            }
+            catch (OperationCanceledException)
+            {
+                // Normal application shutdown.
+            }
         }
     }
 }

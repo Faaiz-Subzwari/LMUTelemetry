@@ -12,7 +12,7 @@ namespace LMUTelemetryTest
 
         public MyMemoryReader()
         {
-            MemoryReader = new RF2MemoryReader(enableDMA: true);
+            MemoryReader = new RF2MemoryReader();
         }
 
         public VehicleTelemetry? GetPlayerTelemetry()
